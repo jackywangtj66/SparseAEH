@@ -103,6 +103,10 @@ def sparseaeh_details(model):
             if parameter.default is not inspect.Parameter.empty
         },
         "kernel": model.kernel.kernel,
+        "length_scale": model.kernel.length_scale,
+        "kernel_gamma": model.kernel.gamma,
+        "coordinate_units": model.kernel.coordinate_units,
+        "kernel_parameter_l_definition": "legacy gamma coefficient, not length_scale",
         "kernel_parameter_l": model.kernel.l,
         "mixture_components": model.K,
         "superspots": model.kernel.M,

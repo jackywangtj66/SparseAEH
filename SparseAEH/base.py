@@ -23,14 +23,22 @@ def _pexp(array):
 
 class Kernel:
 
-    def __init__(self,spatial,ss_loc=None,group_size=16,cov=None,dependency=None,d=5,kernel='laplacian',l=0.01):
+    def __init__(self,spatial,ss_loc=None,group_size=16,cov=None,dependency=None,d=5,kernel='laplacian',l=None,
+                 *, length_scale=None, coordinate_units=None):
         """
         number of superspots: M
         cov: full pre-determined covariance matrix
         dependency format: M-length list of lists, the i-th element indicates the superspots that the i-th superspot is dependent on
         ss_loc: M-length list of lists, the i-th element indicates the spots (ordinal) that the i-th superspots contain
         spatial: spatial coordinates of all spots
-        l: hyperparameter for kernel
+        length_scale: positive spatial scale in the input coordinate units;
+            RBF uses exp(-distance**2 / (2 * length_scale**2)), while Laplacian
+            uses exp(-L1_distance / length_scale). Coordinates are not rescaled.
+        l: legacy gamma coefficient, accepted silently for existing callers;
+            cannot be supplied with length_scale. If neither is supplied,
+            gamma remains 0.01 for compatibility.
+        coordinate_units: optional label for benchmark metadata, e.g. 'um';
+            this label does not convert coordinates or the length scale.
         """
         super().__init__()
         self.N = len(spatial)
@@ -38,7 +46,28 @@ class Kernel:
         #self.ss_loc = ss_loc
         self.spatial = spatial
         self.cond_mean = None
-        self.l = l
+        if kernel not in ('rbf', 'laplacian'):
+            raise ValueError("kernel must be 'rbf' or 'laplacian'")
+        if l is not None and length_scale is not None:
+            raise ValueError("Supply length_scale or legacy l (gamma), not both")
+        if length_scale is not None:
+            length_scale = float(length_scale)
+            if not np.isfinite(length_scale) or length_scale <= 0:
+                raise ValueError("length_scale must be positive and finite")
+            gamma = (0.5 / length_scale / length_scale if kernel == 'rbf'
+                     else 1.0 / length_scale)
+        else:
+            gamma = 0.01 if l is None else float(l)
+        if not np.isfinite(gamma) or gamma <= 0:
+            raise ValueError("kernel gamma must be positive and finite")
+        self.gamma = gamma
+        self.length_scale = (length_scale if length_scale is not None else
+                             (np.sqrt(0.5) / np.sqrt(gamma) if kernel == 'rbf'
+                              else 1.0 / gamma))
+        if not np.isfinite(self.length_scale):
+            raise ValueError("length_scale must be representable as a finite float")
+        self.l = gamma  # Compatibility attribute: still gamma, never length_scale.
+        self.coordinate_units = coordinate_units
         self.d = d
         self.A = []
         self.cond_cov = []
@@ -117,19 +146,19 @@ class Kernel:
                 self.full_cov[i][i] = cov[np.ix_(self.ss_loc[i],self.ss_loc[i])]
             else:
                 if self.kernel == 'rbf':
-                    self.full_cov[i][i] = rbf_kernel(self.spatial[self.ss_loc[i]],gamma=self.l)
+                    self.full_cov[i][i] = rbf_kernel(self.spatial[self.ss_loc[i]],gamma=self.gamma)
                 else:
-                    self.full_cov[i][i] = laplacian_kernel(self.spatial[self.ss_loc[i]],gamma=self.l)
+                    self.full_cov[i][i] = laplacian_kernel(self.spatial[self.ss_loc[i]],gamma=self.gamma)
             for j in self.dependency[i]:
                 if cov is not None:
                     self.full_cov[i][j] = cov[np.ix_(self.ss_loc[i],self.ss_loc[j])]
                 else:
                     if self.kernel == 'rbf':
                         self.full_cov[i][j] = rbf_kernel(self.spatial[self.ss_loc[i]],
-                                                        self.spatial[self.ss_loc[j]],gamma=self.l)
+                                                        self.spatial[self.ss_loc[j]],gamma=self.gamma)
                     else:
                         self.full_cov[i][j] = laplacian_kernel(self.spatial[self.ss_loc[i]],
-                                                              self.spatial[self.ss_loc[j]],gamma=self.l)
+                                                              self.spatial[self.ss_loc[j]],gamma=self.gamma)
         for k in range(self.M):
             for i in self.dependency[k]:
                 for j in self.dependency[k]:
@@ -139,10 +168,10 @@ class Kernel:
                         else:
                             if self.kernel == 'rbf':
                                 self.full_cov[i][j] = rbf_kernel(self.spatial[self.ss_loc[i]],
-                                                                self.spatial[self.ss_loc[j]],gamma=self.l)
+                                                                self.spatial[self.ss_loc[j]],gamma=self.gamma)
                             else:
                                 self.full_cov[i][j] = laplacian_kernel(self.spatial[self.ss_loc[i]],
-                                                                      self.spatial[self.ss_loc[j]],gamma=self.l)
+                                                                      self.spatial[self.ss_loc[j]],gamma=self.gamma)
 
     def _init_ds_eig(self):
         #C_m,C_m
@@ -171,8 +200,14 @@ class Kernel:
 
 
 class MixedGaussian:
-    def __init__(self,spatial,ss_loc=None,group_size=16,cov=None,dependency=None,d=5,kernel='rbf',l=0.01):
-        self.kernel = Kernel(spatial,ss_loc,group_size,cov,dependency,d,kernel,l)
+    def __init__(self,spatial,ss_loc=None,group_size=16,cov=None,dependency=None,d=5,kernel='rbf',l=None,
+                 *, length_scale=None, coordinate_units=None):
+        """Construct a mixture using a fixed length_scale in coordinate units.
+
+        Legacy l remains a gamma coefficient; see Kernel for both conventions.
+        """
+        self.kernel = Kernel(spatial,ss_loc,group_size,cov,dependency,d,kernel,l,
+                             length_scale=length_scale, coordinate_units=coordinate_units)
 
     def update_cond_mean(self):
         #Y:N*G  mean:N*K

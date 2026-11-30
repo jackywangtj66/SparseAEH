@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
+import sys
 from pathlib import Path
 import textwrap
 import time
@@ -17,6 +18,7 @@ from types import MethodType
 import uuid
 
 import numpy as np
+from .benchmark_logging import write_json_atomic
 
 
 class EpochSaveError(RuntimeError):
@@ -31,7 +33,7 @@ def _scalar(value):
 
 
 class EpochRecorder:
-    def __init__(self, output_dir, method):
+    def __init__(self, output_dir, method, save_snapshots=True):
         self.started = time.perf_counter()
         self.method = method
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -43,9 +45,47 @@ class EpochRecorder:
         self.completed = 0
         self.compute_seconds = 0.0
         self.output_seconds = 0.0
+        self.save_snapshots = save_snapshots
+        self.started_count = 0
+        self.computed_count = 0
+        self.attempt = 1
+        self.last_epoch = None
+        self.failed_phase = None
+        self.progress('setup')
+
+    def progress(self, status, **details):
+        event = dict(method=self.method, status=status,
+                     recorded_utc=datetime.now(timezone.utc).isoformat(),
+                     epochs_started=self.started_count,
+                     iterations_completed=self.computed_count,
+                     snapshots_completed=self.completed, attempt=self.attempt, **details)
+        with (self.output_dir / 'progress.jsonl').open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps(event) + '\n')
+        write_json_atomic(self.output_dir / 'progress.json', event)
+
+    @contextmanager
+    def phase(self, label):
+        """Locate failures during the function's work before its first iteration."""
+        self.progress('phase_started', phase=label)
+        started = time.perf_counter()
+        try:
+            yield
+        except BaseException as exc:
+            self.failed_phase = label
+            self.progress('phase_error', phase=label, error=repr(exc),
+                          duration_seconds=time.perf_counter() - started)
+            raise
+        else:
+            self.progress('phase_completed', phase=label,
+                          duration_seconds=time.perf_counter() - started)
 
     def begin(self, state):
         epoch = self._epoch(state) + (self.method == 'rsf_gaussian')
+        if self.last_epoch is not None and epoch <= self.last_epoch:
+            self.attempt += 1
+        self.last_epoch = epoch
+        self.started_count += 1
+        self.progress('iteration_started', epoch=epoch)
         return epoch, time.perf_counter()
 
     def end(self, token, state, error):
@@ -57,6 +97,7 @@ class EpochRecorder:
         folder = self.output_dir / ('event_{:06d}_epoch_{:06d}'.format(self.events, epoch))
         staging = folder.with_name(folder.name + '.partial')
         record = dict(event=self.events, epoch=epoch, method=self.method,
+                      attempt=self.attempt,
                       recorded_utc=datetime.now(timezone.utc).isoformat(),
                       compute_seconds=compute,
                       cumulative_epoch_compute_seconds=self.compute_seconds,
@@ -66,18 +107,23 @@ class EpochRecorder:
         save_error = None
         try:
             if error is None:
-                staging.mkdir()
-                saved = self._save(state, staging)
-                if 'checkpoint' in saved:
-                    saved['checkpoint'] = str(folder / Path(saved['checkpoint']).name)
-                (staging / 'COMPLETE.json').write_text(json.dumps({
-                    'method': self.method, 'epoch': epoch, 'event': self.events,
-                    'files': sorted(p.name for p in staging.iterdir()),
-                }, indent=2), encoding='utf-8')
-                staging.rename(folder)
-                record.update(saved)
-                record['result_dir'] = str(folder)
-                self.completed += 1
+                self.computed_count += 1
+                self.progress('iteration_completed', epoch=epoch, compute_seconds=compute)
+                if self.save_snapshots:
+                    staging.mkdir()
+                    saved = self._save(state, staging)
+                    if 'checkpoint' in saved:
+                        saved['checkpoint'] = str(folder / Path(saved['checkpoint']).name)
+                    (staging / 'COMPLETE.json').write_text(json.dumps({
+                        'method': self.method, 'epoch': epoch, 'event': self.events,
+                        'files': sorted(p.name for p in staging.iterdir()),
+                    }, indent=2), encoding='utf-8')
+                    staging.rename(folder)
+                    record.update(saved)
+                    record['result_dir'] = str(folder)
+                    self.completed += 1
+                elif self.method == 'sparseaeh_gem':
+                    record['log_likelihood'] = _scalar(state['self'].log_likelihood_history[-1])
         except Exception as exc:
             save_error = exc
             record.update(status='checkpoint_error', error=repr(exc))
@@ -87,6 +133,7 @@ class EpochRecorder:
                 handle.write(json.dumps(record, allow_nan=False) + '\n')
         finally:
             self.output_seconds += time.perf_counter() - output_started
+        self.progress(record['status'], epoch=epoch, error=record['error'])
         if save_error is not None:
             raise EpochSaveError('Could not save epoch results: ' + str(folder)) from save_error
 
@@ -97,7 +144,7 @@ class EpochRecorder:
             return int(state['self'].epoch.numpy())
         if self.method == 'mefisto':
             return int(state['i'])
-        if self.method == 'full_covariance_gem':
+        if self.method in ('full_covariance_gem', 'sparseaeh_gem'):
             return int(state['_']) + 1
         raise ValueError('Unknown epoch method: ' + self.method)
 
@@ -148,19 +195,25 @@ class EpochRecorder:
     def finish(self, run):
         """Keep the benchmark's compute time separate from added snapshot I/O."""
         wall = time.perf_counter() - self.started
-        summary = dict(method=self.method, epochs_completed=self.completed,
+        summary = dict(method=self.method, epochs_completed=self.computed_count,
+                       snapshots_completed=self.completed,
+                       iterations_started=self.started_count, iterations_completed=self.computed_count,
                        epoch_events=self.events, epoch_log=str(self.log_path),
                        total_wall_seconds_including_epoch_output=wall,
                        epoch_output_seconds=self.output_seconds,
                        total_seconds_excluding_epoch_output=max(0.0, wall - self.output_seconds),
                        epoch_compute_seconds=self.compute_seconds,
                        timing_scope='total includes setup; epoch timing is one original training-loop pass',
-                       checkpoint_scope=('model and optimizer checkpoint; final factor maps saved separately'
+                       checkpoint_scope=('none; final results only' if not self.save_snapshots else
+                                         'model and optimizer checkpoint; final factor maps saved separately'
                                          if self.method == 'rsf_gaussian'
                                          else 'result arrays, not a resumable optimizer checkpoint'))
         run.finish_timing(summary['total_seconds_excluding_epoch_output'])
         run.details.update(summary)
         (self.output_dir / 'summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+        self.progress('error' if sys.exc_info()[0] is not None else 'finished',
+                      error=repr(sys.exc_info()[1]) if sys.exc_info()[0] is not None else None,
+                      failed_phase=self.failed_phase)
 
 
 _LOOPS = {
@@ -168,6 +221,7 @@ _LOOPS = {
     'rsf_gaussian': 'while (not self.converged) and (self.epoch < num_epochs): pass',
     'mefisto': 'for i in range(1, self.options["maxiter"]): pass',
     'full_covariance_gem': 'for _ in range(iter): pass',
+    'sparseaeh_gem': 'for _ in range(iter): pass',
 }
 
 
@@ -197,6 +251,21 @@ def instrument_epochs(function, recorder):
         raise RuntimeError('Unsupported training loop for ' + recorder.method
                            + '; no training was started. Check the installed package version.')
     loop = loops[0]
+    # Keep a source-level record of setup calls such as SpatialDE's initial ELBO.
+    # This does not inspect array values or change the order of evaluation.
+    if loop in definition.body:
+        position = definition.body.index(loop)
+        prefix = []
+        for node in definition.body[:position]:
+            if isinstance(node, (ast.Assign, ast.Expr)) and any(
+                    isinstance(item, ast.Call) for item in ast.walk(node)):
+                label = original.__qualname__ + ': ' + ast.unparse(node).splitlines()[0][:180]
+                wrapped_phase = ast.parse('with _crc_epoch_recorder.phase(' + repr(label) + '): pass').body[0]
+                wrapped_phase.body = [node]
+                prefix.append(wrapped_phase)
+            else:
+                prefix.append(node)
+        definition.body[:position] = prefix
     # finally executes on early convergence too; failed iterations are logged but
     # never saved as successful results. No frame/array references are retained.
     wrapper = ast.parse('''
