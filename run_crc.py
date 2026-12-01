@@ -33,6 +33,8 @@ def parse_args(argv=None):
     parser.add_argument('--no-reference', action='store_true', help='Skip RCTD scoring.')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--threads', type=int, default=1)
+    parser.add_argument('--length-scale-um', type=float, default=None,
+                        help='Fixed RBF length scale in micrometers for SparseAEH, full GEM and SpatialDE; default: notebook reference.')
     parser.add_argument('--time-limit-hours', type=float, default=None,
                         help='Whole-worker wall-time limit; default: no runner limit.')
     parser.add_argument('--rss-limit-gib', type=float, default=None,
@@ -46,6 +48,11 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error('--threads must be positive')
+    if args.length_scale_um is not None:
+        if not math.isfinite(args.length_scale_um) or args.length_scale_um <= 0:
+            parser.error('--length-scale-um must be positive and finite')
+        if args.method in ('rsf', 'mefisto') or args.preflight_only:
+            parser.error('--length-scale-um applies only to actual SparseAEH, full-covariance or SpatialDE fits')
     for name in ('time_limit_hours', 'rss_limit_gib', 'traceback_interval_minutes'):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value < 0 or
@@ -240,6 +247,8 @@ def execute_workflow(args, output, status, update):
             'CRC_RUN_FULL_COVARIANCE': args.method == 'full-covariance',
         }
         ns['_crc_script_overrides'] = overrides
+        if args.length_scale_um is not None:
+            overrides['CRC_LENGTH_SCALE_UM'] = args.length_scale_um
 
         def execute(cell_id, initialize_only=False):
             update(cell_id)
