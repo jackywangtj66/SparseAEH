@@ -424,13 +424,21 @@ class MixedGaussian:
                     covariance_update='line_search',delta_bounds=(0.0,10.0),
                     scale_floor=1e-8,search_grid_size=12,search_refinements=3,
                     search_xatol=1e-4,acceptance_tolerance=1e-10,
-                    likelihood_tolerance=1e-6):
+                    likelihood_tolerance=1e-6, *, iteration_times=None):
         """Fit the normalized block-conditional mixture.
 
         The default covariance step profiles sigma_sq and searches delta. The
         Frobenius choice calls the original hybrid fitting routine unchanged.
+        If provided, iteration_times receives one elapsed wall time in seconds
+        per completed likelihood-based GEM iteration, including the stopping
+        check. The initial likelihood and final responsibility refresh are
+        outside the iteration loop.
         """
+        if iteration_times is not None and not isinstance(iteration_times, list):
+            raise TypeError("iteration_times must be a list")
         if covariance_update == 'frobenius':
+            if iteration_times is not None:
+                raise ValueError("iteration_times requires covariance_update='line_search'")
             warnings.warn("The legacy Frobenius fit is not a likelihood M-step and "
                           "does not have the line-search safeguard.", RuntimeWarning)
             return self._run_cluster_frobenius_legacy(
@@ -490,6 +498,8 @@ class MixedGaussian:
         self.log_likelihood_history.append(observed)
 
         for _ in range(iter):
+            if iteration_times is not None:
+                iteration_started = time.perf_counter()
             log_joint = ll + log_pi
             self.omega = np.exp(log_joint - logsumexp(log_joint,axis=1,keepdims=True))
             previous_mean = self.mean.copy()
@@ -503,8 +513,11 @@ class MixedGaussian:
             updated = float(logsumexp(ll + log_pi,axis=1).sum())
             self.log_likelihood_history.append(updated)
             relative_change = abs(updated-observed)/max(1.0,abs(observed))
-            if (np.mean(np.abs(new_mean-previous_mean)) <= threshold
-                    and relative_change <= likelihood_tolerance):
+            converged = (np.mean(np.abs(new_mean-previous_mean)) <= threshold
+                         and relative_change <= likelihood_tolerance)
+            if iteration_times is not None:
+                iteration_times.append(time.perf_counter() - iteration_started)
+            if converged:
                 break
             observed = updated
 
